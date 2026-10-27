@@ -76,7 +76,7 @@ recreate-test-db:
 # (wt-create с базой отключает подключения к шаблону — тут наоборот, источник не трогаем).
 # pg-инструменты берём из контейнера postgresdb16: хостовый pg_dump старее серверного PG16
 # и в пайпе абортится молча — pipefail обязателен.
-#   just db-clone 11_mrp 11_mrp_scratch
+#   just db-clone <база> <база>_scratch
 [positional-arguments]
 db-clone src dst:
     #!/usr/bin/env bash
@@ -89,7 +89,7 @@ db-clone src dst:
 
 # Раскатать дамп базы (plain SQL, голый или .gz, в т.ч. снятый с pg_dump -C)
 # в ЛОКАЛЬНУЮ postgres (параметры из local.conf).
-# Имя базы по умолчанию — из имени файла: 11_mrp_dev_2026-10-02.gz -> 11_mrp_dev_2026-10-02
+# Имя базы по умолчанию — из имени файла: <база>_dev_2026-10-02.gz -> <база>_dev
 # Примеры:
 #   just dump-load ~/Downloads/dump.gz          # новая база с именем из файла
 #   just dump-load ~/Downloads/dump.gz my_base  # в базу my_base
@@ -369,16 +369,28 @@ check-ci:
     PYEOF
 
 # Grep лога боя (PROD_LOG проекта) без «Запрос:»-простыней.
+# PROD_SSH_USER обязателен и свой у каждого проекта — export в justfile проекта
+# (юзер боевого инстанса: без sudo, psql по peer-auth с ролью своего инстанса).
 # Время в логе — UTC. Пример: just prod-log-grep 'cannot follow twice'
 prod-log-grep pattern:
     #!/usr/bin/env bash
-    ssh root@{{PROD_HOST}} "grep -in -- '{{pattern}}' {{PROD_LOG}} | grep -v Запрос | cut -c1-300 | tail -50"
+    ssh ${PROD_SSH_USER:?задайте export PROD_SSH_USER в justfile проекта}@{{PROD_HOST}} "grep -in -- '{{pattern}}' {{PROD_LOG}} | grep -v Запрос | cut -c1-300 | tail -50"
+
+# Диапазон строк лога боя целиком (номера строк — из prod-log-grep):
+# полный трейс исключения, который prod-log-grep режет до 300 символов.
+# Пример: just prod-log-trace 103350 103490
+prod-log-trace from to:
+    #!/usr/bin/env bash
+    ssh ${PROD_SSH_USER:?задайте export PROD_SSH_USER в justfile проекта}@{{PROD_HOST}} "sed -n '{{from}},{{to}}p' {{PROD_LOG}} | grep -v Запрос | cut -c1-2000"
 
 # Read-only SQL в боевую базу PROD_DB на хосте PROD_HOST: запрос выполняется
 # в READ ONLY транзакции — любой DML/DDL упадёт на стороне PG.
+# Ходят под PROD_SSH_USER (обязателен, export в justfile проекта): psql по
+# peer-auth с ролью одноимённой ОС-юзеру — права только на свою базу
+# инстанса; другая база/инстанс на хосте — соответствующий юзер.
 # Данные для тикетов, которые закрыты ACL бота.
 # Пример: just prod-sql "SELECT id, name FROM res_partner WHERE id = 1"
 prod-sql *sql:
     #!/usr/bin/env bash
     query="BEGIN TRANSACTION READ ONLY; {{sql}}; ROLLBACK"
-    ssh root@{{PROD_HOST}} "sudo -u postgres psql {{PROD_DB}} -At -F' | ' -c \"${query}\""
+    ssh ${PROD_SSH_USER:?задайте export PROD_SSH_USER в justfile проекта}@{{PROD_HOST}} "psql {{PROD_DB}} -At -F' | ' -c \"${query}\""
