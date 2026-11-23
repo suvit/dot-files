@@ -394,3 +394,11 @@ prod-sql *sql:
     #!/usr/bin/env bash
     query="BEGIN TRANSACTION READ ONLY; {{sql}}; ROLLBACK"
     ssh ${PROD_SSH_USER:?задайте export PROD_SSH_USER в justfile проекта}@{{PROD_HOST}} "psql {{PROD_DB}} -At -F' | ' -c \"${query}\""
+
+# Колонки таблицы на бою (information_schema) — перед SQL к незнакомой таблице,
+# чтобы не угадывать имена/типы колонок вслепую.
+# Пример: just prod-cols format_param_value
+prod-cols table:
+    #!/usr/bin/env bash
+    query="SELECT column_name, data_type FROM information_schema.columns WHERE table_name='{{table}}' ORDER BY ordinal_position"
+    ssh ${PROD_SSH_USER:?задайте export PROD_SSH_USER в justfile проекта}@{{PROD_HOST}} "psql {{PROD_DB}} -At -F' | ' -c \"${query}\""
