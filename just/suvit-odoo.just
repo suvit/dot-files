@@ -383,6 +383,14 @@ prod-log-trace from to:
     #!/usr/bin/env bash
     ssh ${PROD_SSH_USER:?задайте export PROD_SSH_USER в justfile проекта}@{{PROD_HOST}} "sed -n '{{from}},{{to}}p' {{PROD_LOG}} | grep -v Запрос | cut -c1-2000"
 
+# Как prod-log-trace, но СО строками «Запрос» — это SQL-лог: видно, какие
+# таблицы читал вызов (что делал запрос). Атрибуции юзера/URL в логе нет:
+# werkzeug access-лог выключен, call_kw пишется только для медленных.
+# Пример: just prod-log-req 103350 103490
+prod-log-req from to:
+    #!/usr/bin/env bash
+    ssh ${PROD_SSH_USER:?задайте export PROD_SSH_USER в justfile проекта}@{{PROD_HOST}} "sed -n '{{from}},{{to}}p' {{PROD_LOG}} | cut -c1-2000"
+
 # Read-only SQL в боевую базу PROD_DB на хосте PROD_HOST: запрос выполняется
 # в READ ONLY транзакции — любой DML/DDL упадёт на стороне PG.
 # Ходят под PROD_SSH_USER (обязателен, export в justfile проекта): psql по
@@ -390,10 +398,18 @@ prod-log-trace from to:
 # инстанса; другая база/инстанс на хосте — соответствующий юзер.
 # Данные для тикетов, которые закрыты ACL бота.
 # Пример: just prod-sql "SELECT id, name FROM res_partner WHERE id = 1"
+# Теги BEGIN/ROLLBACK стрипаются на выводе (урок 01.12: читатели вручную
+# седили первую/последнюю строку); при ошибке psql — сырой вывод + exit-код.
 prod-sql *sql:
     #!/usr/bin/env bash
     query="BEGIN TRANSACTION READ ONLY; {{sql}}; ROLLBACK"
-    ssh ${PROD_SSH_USER:?задайте export PROD_SSH_USER в justfile проекта}@{{PROD_HOST}} "psql {{PROD_DB}} -At -F' | ' -c \"${query}\""
+    if out=$(ssh ${PROD_SSH_USER:?задайте export PROD_SSH_USER в justfile проекта}@{{PROD_HOST}} "psql {{PROD_DB}} -At -F' | ' -c \"${query}\""); then
+        printf '%s\n' "$out" | sed '1d;$d'
+    else
+        status=$?
+        printf '%s\n' "$out" >&2
+        exit "$status"
+    fi
 
 # Колонки таблицы на бою (information_schema) — перед SQL к незнакомой таблице,
 # чтобы не угадывать имена/типы колонок вслепую.
@@ -402,3 +418,37 @@ prod-cols table:
     #!/usr/bin/env bash
     query="SELECT column_name, data_type FROM information_schema.columns WHERE table_name='{{table}}' ORDER BY ordinal_position"
     ssh ${PROD_SSH_USER:?задайте export PROD_SSH_USER в justfile проекта}@{{PROD_HOST}} "psql {{PROD_DB}} -At -F' | ' -c \"${query}\""
+
+# «Правки влиты?» одним вызовом: HEAD дистрибутива боя (PROD_DIST — git clone,
+# где живёт исполняемый код) против origin/11.0, время выката (.git/FETCH_HEAD)
+# и старта odoo-процесса (/proc/<pid>). Код в процессе равен коду в GitLab
+# только при выкате ПОСЛЕ мержа + рестарте odoo — иначе бой строит старым
+# кодом (урок 0585: «изменения влиты» при неперезапущенном процессе).
+# Пример: just prod-code-status
+prod-code-status:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    git fetch -q origin 11.0
+    local_head=$(git rev-parse --short=10 origin/11.0)
+    echo "origin/11.0: ${local_head} (локально)"
+    read -r dist_head pulled started < <(ssh ${PROD_SSH_USER:?задайте export PROD_SSH_USER в justfile проекта}@{{PROD_HOST}} "
+        d={{PROD_DIST}}
+        p=\$(pgrep -f odoo-bin | head -1)
+        echo \"\$(git -C \$d rev-parse --short=10 HEAD) \$(stat -c %Y \$d/.git/FETCH_HEAD 2>/dev/null || echo 0) \$(stat -c %Y /proc/\${p:?odoo-bin не найден})\"")
+    echo "dist HEAD:  ${dist_head}"
+    if [ "${pulled}" = "0" ]; then
+        echo "выкат:      не было (нет FETCH_HEAD)"
+    else
+        echo "выкат:      $(date -d @${pulled} '+%d.%m %H:%M')"
+    fi
+    echo "odoo старт: $(date -d @${started} '+%d.%m %H:%M')"
+    if [ "${dist_head}" = "${local_head}" ]; then
+        echo "dist == origin/11.0: ДА"
+    else
+        echo "dist == origin/11.0: НЕТ — нужен git pull в dist"
+    fi
+    if [ "${pulled}" -gt "${started}" ]; then
+        echo "выкат после старта odoo: НУЖЕН РЕСТАРТ"
+    else
+        echo "рестарт не требуется (выкат до старта процесса)"
+    fi
