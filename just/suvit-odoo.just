@@ -373,9 +373,14 @@ check-ci:
 # (юзер боевого инстанса: без sudo, psql по peer-auth с ролью своего инстанса).
 # Время в логе — UTC. Пример: just prod-log-grep 'cannot follow twice'
 # Разовые перекрытия — env: PROD_LOG=/path PROD_HOST=хост just prod-log-grep ...
+[positional-arguments]
 prod-log-grep pattern:
     #!/usr/bin/env bash
-    ssh ${PROD_SSH_USER:?задайте export PROD_SSH_USER в justfile проекта}@${PROD_HOST:-{{PROD_HOST}}} "grep -in -- '{{pattern}}' ${PROD_LOG:-{{PROD_LOG}}} | grep -v Запрос | cut -c1-300 | tail -50"
+    # Паттерн идёт в base64 (как SQL в prod-sql): слои кавычек ssh съедали
+    # двойные кавычки паттерна — поиск по 'bad query: UPDATE "table"' молча
+    # не находил (урок E154, 02.12.2026).
+    b64=$(printf '%s' "$1" | base64 -w0)
+    ssh ${PROD_SSH_USER:?задайте export PROD_SSH_USER в justfile проекта}@${PROD_HOST:-{{PROD_HOST}}} "grep -Ein -- \"\$(echo ${b64} | base64 -d)\" ${PROD_LOG:-{{PROD_LOG}}} | grep -v Запрос | cut -c1-300 | tail -50"
 
 # Диапазон строк лога боя целиком (номера строк — из prod-log-grep):
 # полный трейс исключения, который prod-log-grep режет до 300 символов.
@@ -403,10 +408,15 @@ prod-log-req from to:
 # седили первую/последнюю строку); при ошибке psql — сырой вывод + exit-код.
 # Чужая база того же инстанса — env-перекрытием: PROD_DB=11_archive just prod-sql ...
 # (урок E48: PROD_DB=... just ... без env_var-декларации молча шёл в дефолтную базу).
+[positional-arguments]
 prod-sql *sql:
     #!/usr/bin/env bash
-    query="BEGIN TRANSACTION READ ONLY; {{sql}}; ROLLBACK"
-    if out=$(ssh ${PROD_SSH_USER:?задайте export PROD_SSH_USER в justfile проекта}@${PROD_HOST:-{{PROD_HOST}}} "psql ${PROD_DB:-{{PROD_DB}}} -At -F' | ' -c \"${query}\""); then
+    # SQL идёт в base64: он проходит два слоя кавычек (локальный bash и
+    # ssh "psql -c \"...\""), и внутренние двойные кавычки колонок ("end")
+    # на удалённой стороне закрывали строку -c — syntax error по голому
+    # ключевому слову (урок E154, 02.12.2026).
+    query=$(printf 'BEGIN TRANSACTION READ ONLY; %s; ROLLBACK' "$*" | base64 -w0)
+    if out=$(ssh ${PROD_SSH_USER:?задайте export PROD_SSH_USER в justfile проекта}@${PROD_HOST:-{{PROD_HOST}}} "psql ${PROD_DB:-{{PROD_DB}}} -At -F' | ' -c \"\$(echo ${query} | base64 -d)\""); then
         printf '%s\n' "$out" | sed '1d;$d'
     else
         status=$?
@@ -436,7 +446,9 @@ prod-code-status:
     echo "origin/11.0: ${local_head} (локально)"
     read -r dist_head pulled started < <(ssh ${PROD_SSH_USER:?задайте export PROD_SSH_USER в justfile проекта}@${PROD_HOST:-{{PROD_HOST}}} "
         d=${PROD_DIST:-{{PROD_DIST}}}
-        p=\$(pgrep -f odoo-bin | head -1)
+        # pgrep -u: на хосте несколько odoo разных юзеров (mrp-11/mrp-19/archive);
+        # без якоря head -1 брал чужой процесс и odoo старт врал (урок E154, 02.12.2026)
+        p=\$(pgrep -u ${PROD_SSH_USER} -f odoo-bin | head -1)
         echo \"\$(git -C \$d rev-parse --short=10 HEAD) \$(stat -c %Y \$d/.git/FETCH_HEAD 2>/dev/null || echo 0) \$(stat -c %Y /proc/\${p:?odoo-bin не найден})\"")
     echo "dist HEAD:  ${dist_head}"
     if [ "${pulled}" = "0" ]; then
