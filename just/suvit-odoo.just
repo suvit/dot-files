@@ -372,16 +372,17 @@ check-ci:
 # PROD_SSH_USER обязателен и свой у каждого проекта — export в justfile проекта
 # (юзер боевого инстанса: без sudo, psql по peer-auth с ролью своего инстанса).
 # Время в логе — UTC. Пример: just prod-log-grep 'cannot follow twice'
+# Разовые перекрытия — env: PROD_LOG=/path PROD_HOST=хост just prod-log-grep ...
 prod-log-grep pattern:
     #!/usr/bin/env bash
-    ssh ${PROD_SSH_USER:?задайте export PROD_SSH_USER в justfile проекта}@{{PROD_HOST}} "grep -in -- '{{pattern}}' {{PROD_LOG}} | grep -v Запрос | cut -c1-300 | tail -50"
+    ssh ${PROD_SSH_USER:?задайте export PROD_SSH_USER в justfile проекта}@${PROD_HOST:-{{PROD_HOST}}} "grep -in -- '{{pattern}}' ${PROD_LOG:-{{PROD_LOG}}} | grep -v Запрос | cut -c1-300 | tail -50"
 
 # Диапазон строк лога боя целиком (номера строк — из prod-log-grep):
 # полный трейс исключения, который prod-log-grep режет до 300 символов.
 # Пример: just prod-log-trace 103350 103490
 prod-log-trace from to:
     #!/usr/bin/env bash
-    ssh ${PROD_SSH_USER:?задайте export PROD_SSH_USER в justfile проекта}@{{PROD_HOST}} "sed -n '{{from}},{{to}}p' {{PROD_LOG}} | grep -v Запрос | cut -c1-2000"
+    ssh ${PROD_SSH_USER:?задайте export PROD_SSH_USER в justfile проекта}@${PROD_HOST:-{{PROD_HOST}}} "sed -n '{{from}},{{to}}p' ${PROD_LOG:-{{PROD_LOG}}} | grep -v Запрос | cut -c1-2000"
 
 # Как prod-log-trace, но СО строками «Запрос» — это SQL-лог: видно, какие
 # таблицы читал вызов (что делал запрос). Атрибуции юзера/URL в логе нет:
@@ -389,7 +390,7 @@ prod-log-trace from to:
 # Пример: just prod-log-req 103350 103490
 prod-log-req from to:
     #!/usr/bin/env bash
-    ssh ${PROD_SSH_USER:?задайте export PROD_SSH_USER в justfile проекта}@{{PROD_HOST}} "sed -n '{{from}},{{to}}p' {{PROD_LOG}} | cut -c1-2000"
+    ssh ${PROD_SSH_USER:?задайте export PROD_SSH_USER в justfile проекта}@${PROD_HOST:-{{PROD_HOST}}} "sed -n '{{from}},{{to}}p' ${PROD_LOG:-{{PROD_LOG}}} | cut -c1-2000"
 
 # Read-only SQL в боевую базу PROD_DB на хосте PROD_HOST: запрос выполняется
 # в READ ONLY транзакции — любой DML/DDL упадёт на стороне PG.
@@ -400,10 +401,12 @@ prod-log-req from to:
 # Пример: just prod-sql "SELECT id, name FROM res_partner WHERE id = 1"
 # Теги BEGIN/ROLLBACK стрипаются на выводе (урок 01.12: читатели вручную
 # седили первую/последнюю строку); при ошибке psql — сырой вывод + exit-код.
+# Чужая база того же инстанса — env-перекрытием: PROD_DB=11_archive just prod-sql ...
+# (урок E48: PROD_DB=... just ... без env_var-декларации молча шёл в дефолтную базу).
 prod-sql *sql:
     #!/usr/bin/env bash
     query="BEGIN TRANSACTION READ ONLY; {{sql}}; ROLLBACK"
-    if out=$(ssh ${PROD_SSH_USER:?задайте export PROD_SSH_USER в justfile проекта}@{{PROD_HOST}} "psql {{PROD_DB}} -At -F' | ' -c \"${query}\""); then
+    if out=$(ssh ${PROD_SSH_USER:?задайте export PROD_SSH_USER в justfile проекта}@${PROD_HOST:-{{PROD_HOST}}} "psql ${PROD_DB:-{{PROD_DB}}} -At -F' | ' -c \"${query}\""); then
         printf '%s\n' "$out" | sed '1d;$d'
     else
         status=$?
@@ -417,7 +420,7 @@ prod-sql *sql:
 prod-cols table:
     #!/usr/bin/env bash
     query="SELECT column_name, data_type FROM information_schema.columns WHERE table_name='{{table}}' ORDER BY ordinal_position"
-    ssh ${PROD_SSH_USER:?задайте export PROD_SSH_USER в justfile проекта}@{{PROD_HOST}} "psql {{PROD_DB}} -At -F' | ' -c \"${query}\""
+    ssh ${PROD_SSH_USER:?задайте export PROD_SSH_USER в justfile проекта}@${PROD_HOST:-{{PROD_HOST}}} "psql ${PROD_DB:-{{PROD_DB}}} -At -F' | ' -c \"${query}\""
 
 # «Правки влиты?» одним вызовом: HEAD дистрибутива боя (PROD_DIST — git clone,
 # где живёт исполняемый код) против origin/11.0, время выката (.git/FETCH_HEAD)
@@ -431,8 +434,8 @@ prod-code-status:
     git fetch -q origin 11.0
     local_head=$(git rev-parse --short=10 origin/11.0)
     echo "origin/11.0: ${local_head} (локально)"
-    read -r dist_head pulled started < <(ssh ${PROD_SSH_USER:?задайте export PROD_SSH_USER в justfile проекта}@{{PROD_HOST}} "
-        d={{PROD_DIST}}
+    read -r dist_head pulled started < <(ssh ${PROD_SSH_USER:?задайте export PROD_SSH_USER в justfile проекта}@${PROD_HOST:-{{PROD_HOST}}} "
+        d=${PROD_DIST:-{{PROD_DIST}}}
         p=\$(pgrep -f odoo-bin | head -1)
         echo \"\$(git -C \$d rev-parse --short=10 HEAD) \$(stat -c %Y \$d/.git/FETCH_HEAD 2>/dev/null || echo 0) \$(stat -c %Y /proc/\${p:?odoo-bin не найден})\"")
     echo "dist HEAD:  ${dist_head}"
@@ -447,6 +450,58 @@ prod-code-status:
     else
         echo "dist == origin/11.0: НЕТ — нужен git pull в dist"
     fi
+
+# ---------------------------------------------------------------------------
+# Тесты модуля в мини-базе
+
+# Тесты ОДНОГО модуля в свежей demo мини-базе. Только для модулей с лёгкими
+# зависимостями (suvit_*); формат-модули тянут полграфа — им test-unit проекта
+# на клоне тестовой базы.
+# Почему мини-база, а не -u на копии боя: update_list втягивает всю очередь
+# отставших версий и падает на чужих констрейнтах (урок E48, 02.12.2026).
+# Почему demo: v11 гоняет тесты только при has_demo (loading.py:209) — БД без
+# demo молча пропускает все тесты при зелёном прогоне (урок E48: два «зелёных»
+# круга без единого теста). Страж «Ran N tests» — как в test-unit формата:
+# в логе нет маркера = красный, независимо от exit-кода odoo.
+# Для worktree — второй аргумент: свой conf с путём worktree первым в
+# addons_path (скопировать local.conf проекта).
+# Пример: just test-module suvit_sentry
+#         just test-module suvit_sentry /tmp/wt-e48-odoo.conf
+test-module module conf="local.conf":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    [ -f "{{conf}}" ] || { echo "Нет {{conf}} — запускать из корня проекта или указать conf"; exit 1; }
+    if [ -z "${_SVD_LIMITED:-}" ] && command -v systemd-run >/dev/null && [ -n "${XDG_RUNTIME_DIR:-}" ]; then
+        exec systemd-run --user --scope -p MemoryMax=2G -p CPUQuota=50% \
+            env _SVD_LIMITED=1 "$0" test-module "{{module}}" "{{conf}}"
+    fi
+    MAIN_DIR="$(cd "$(git rev-parse --git-common-dir)/.." && pwd)"
+    [ "$PWD" = "$MAIN_DIR" ] || export PIPENV_PIPFILE="$MAIN_DIR/Pipfile"
+    eval "$(just --quiet db-env)"
+    DB="test_module_{{module}}"
+    export PGPASSWORD="$DB_PASSWORD"
+    psql -h "$DB_HOST" -p "$DB_PORT" -U "$DB_USER" -d postgres \
+        -c "DROP DATABASE IF EXISTS \"$DB\"" >/dev/null
+    TEST_PORT=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()')
+    TEST_LOG="/tmp/test-module-{{module}}-$(git branch --show-current | tr / -).log"
+    RC=0
+    TEST_QUEUE_JOB_NO_DELAY=1 PYTHONBREAKPOINT="builtins.RuntimeError" \
+        pipenv run odoo -c "{{conf}}" -d "$DB" -i "{{module}}" --test-enable --stop-after-init \
+        --xmlrpc-port "$TEST_PORT" --log-level=warn --log-handler=odoo.addons:INFO 2>&1 \
+        | tee "$TEST_LOG" || RC=$?
+    if ! grep -qE "Ran [0-9]+ tests?" "$TEST_LOG"; then
+        echo "ТЕСТЫ НЕ ЗАПУСКАЛИСЬ (в логе нет 'Ran N tests') — проверь addons_path в conf и demo-режим (v11: без demo тесты не гоняются)"
+        RC=1
+    fi
+    if grep -q "At least one test failed" "$TEST_LOG"; then
+        grep -m1 -A6 "FAILED\|AttributeError\|bad query" "$TEST_LOG" | cut -c1-400 || true
+        RC=1
+    fi
+    psql -h "$DB_HOST" -p "$DB_PORT" -U "$DB_USER" -d postgres \
+        -c "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '$DB' AND pid <> pg_backend_pid()" >/dev/null 2>&1 || true
+    psql -h "$DB_HOST" -p "$DB_PORT" -U "$DB_USER" -d postgres \
+        -c "DROP DATABASE IF EXISTS \"$DB\"" >/dev/null
+    exit "$RC"
     if [ "${pulled}" -gt "${started}" ]; then
         echo "выкат после старта odoo: НУЖЕН РЕСТАРТ"
     else
