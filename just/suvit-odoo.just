@@ -380,6 +380,8 @@ check-ci:
 # Grep лога боя (PROD_LOG проекта) без «Запрос:»-простыней.
 # PROD_SSH_USER обязателен и свой у каждого проекта — export в justfile проекта
 # (юзер боевого инстанса: без sudo, psql по peer-auth с ролью своего инстанса).
+# Permission denied под этим юзером = его ssh-ключ на бою не заведён:
+# точечный прогон `just play <плейбук> -t ssh` (роль project, files/keys/*.pub).
 # Время в логе — UTC. Пример: just prod-log-grep 'cannot follow twice'
 # Разовые перекрытия — env: PROD_LOG=/path PROD_HOST=хост just prod-log-grep ...
 [positional-arguments]
