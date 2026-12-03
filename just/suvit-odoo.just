@@ -351,16 +351,28 @@ wt-remove name db="":
 # Сбросить ветку worktree на свежую базовую (11.0): fetch, несившее — в /tmp
 # (патч незакоммиченного, архив untracked, тег wt-backup-* на локальные коммиты),
 # reset --hard, чистка untracked. local.conf/.wt-db/база не трогаются.
+# Перед сбросом ветка wt ставится на имя worktree (checkout -B <имя>):
+# подлива двигает именно её; прежняя ветка (задачная, для MR) остаётся
+# нетронутой на своих коммитах.
 # Несившее после сброса вносить заново по свежим файлам и перегонять тесты
 # (соседние строки и сигнатуры могли измениться в чужих мержах).
 # База: origin/11.0, env WT_RESET_BASE перекрывает (другой репо).
-# Из основной папки или из самого worktree. Пример: just wt-reset ai-work3
+# Из основной папки или из самого worktree. Из корня wt имя можно не указывать —
+# выводится из cwd; из общей папки имя обязательно. Пример: just wt-reset ai-work3
 [positional-arguments]
-wt-reset name:
+wt-reset name="":
     #!/usr/bin/env bash
     set -e
     NAME="$1"
     MAIN_DIR="$(cd "$(git rev-parse --git-common-dir)/.." && pwd)"
+    # Без имени — взять из cwd, если мы внутри worktree (явный аргумент сильнее)
+    if [ -z "$NAME" ]; then
+        TOP="$(git rev-parse --show-toplevel 2>/dev/null || true)"
+        case "$TOP" in
+            */.claude/worktrees/*) NAME="$(basename "$TOP")" ;;
+        esac
+    fi
+    [ -n "$NAME" ] || { echo "Нет имени: запусти из корня worktree или укажи явно — just wt-reset <имя>"; exit 1; }
     cd "$MAIN_DIR"
     WT_DIR=".claude/worktrees/$NAME"
     [ -d "$WT_DIR" ] || { echo "Нет worktree: $WT_DIR"; exit 1; }
@@ -398,6 +410,22 @@ wt-reset name:
         git -C "$WT_DIR" tag "$TAG" HEAD
         git -C "$WT_DIR" diff "$BASE"...HEAD > "$STEM/commits.patch"
         echo "  Локальные коммиты: тег $TAG, патч $STEM/commits.patch"
+    fi
+
+    # 2b. Ветка wt = имя worktree: подлива (reset) двигает именно её, а не какую есть.
+    #     Задачная ветка (для MR) остаётся на своих коммитах с своим именем.
+    CUR="$(git -C "$WT_DIR" branch --show-current)"
+    if [ "$CUR" != "$NAME" ]; then
+        if git -C "$WT_DIR" show-ref --verify --quiet "refs/heads/$NAME"; then
+            if [ "$(git -C "$WT_DIR" rev-list --count "$BASE..refs/heads/$NAME")" -gt 0 ] \
+               && [ "$(git -C "$WT_DIR" rev-parse "refs/heads/$NAME")" != "$(git -C "$WT_DIR" rev-parse HEAD)" ]; then
+                TAG="wt-backup-$NAME-oldbranch-$(date +%Y%m%d-%H%M%S)"
+                git -C "$WT_DIR" tag "$TAG" "refs/heads/$NAME"
+                echo "  Прежняя ветка $NAME (не HEAD): тег $TAG"
+            fi
+        fi
+        git -C "$WT_DIR" checkout -B "$NAME" HEAD
+        echo "  Ветка: ${CUR:-detached} -> $NAME (прежняя не тронута)"
     fi
 
     # 3. Сброс на свежую базу; ignored (local.conf, .wt-db, .odoo-data) clean не трогает
