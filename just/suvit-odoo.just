@@ -15,6 +15,15 @@
 # ---------------------------------------------------------------------------
 # Вспомогательное
 
+# Дистрибутив боя для prod-code-status (git clone с исполняемым кодом).
+# Не параметр проекта: путь — дефолт роли project-odoo (odoo_common_dir/dist),
+# формула /home/{PROD_SSH_USER}/.local/share/Odoo/dist/{имя главного репо},
+# имя репо — из remote.origin.url ({{}} в присваивании и env в backtick не
+# работают — только конкатенация + с обычной переменной). Проекту PROD_DIST
+# задавать НЕ нужно (повторное определение роняет just); кастомный odoo_home
+# на бою — править формулу тут.
+PROD_DIST := "/home/" + PROD_SSH_USER + "/.local/share/Odoo/dist/" + `basename -s .git "$(git config --get remote.origin.url)" || echo unknown`
+
 # Параметры подключения к БД из local.conf (env DB_* имеют приоритет).
 # Используется внутри other-рецептов: just --quiet db-env
 [private]
