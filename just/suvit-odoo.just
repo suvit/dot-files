@@ -348,6 +348,75 @@ wt-remove name db="":
         fi
     fi
 
+# Сбросить ветку worktree на свежую базовую (11.0): fetch, несившее — в /tmp
+# (патч незакоммиченного, архив untracked, тег wt-backup-* на локальные коммиты),
+# reset --hard, чистка untracked. local.conf/.wt-db/база не трогаются.
+# Несившее после сброса вносить заново по свежим файлам и перегонять тесты
+# (соседние строки и сигнатуры могли измениться в чужих мержах).
+# База: origin/11.0, env WT_RESET_BASE перекрывает (другой репо).
+# Из основной папки или из самого worktree. Пример: just wt-reset ai-work3
+[positional-arguments]
+wt-reset name:
+    #!/usr/bin/env bash
+    set -e
+    NAME="$1"
+    MAIN_DIR="$(cd "$(git rev-parse --git-common-dir)/.." && pwd)"
+    cd "$MAIN_DIR"
+    WT_DIR=".claude/worktrees/$NAME"
+    [ -d "$WT_DIR" ] || { echo "Нет worktree: $WT_DIR"; exit 1; }
+    BASE="${WT_RESET_BASE:-origin/11.0}"
+    REMOTE="${BASE%%/*}"
+    BASE_BRANCH="${BASE#*/}"
+
+    echo "Fetch $REMOTE $BASE_BRANCH..."
+    git fetch "$REMOTE" "$BASE_BRANCH"
+
+    STEM="/tmp/wt-reset-$NAME-$(date +%Y%m%d-%H%M%S)"
+    STEM_USED=""
+    CLEAN=""
+
+    # 1. Незакоммиченное и untracked — в /tmp
+    if [ -n "$(git -C "$WT_DIR" status --porcelain)" ]; then
+        mkdir -p "$STEM"
+        STEM_USED=1
+        if [ -n "$(git -C "$WT_DIR" status --porcelain --untracked-files=no)" ]; then
+            git -C "$WT_DIR" diff HEAD > "$STEM/branch.patch"
+            echo "  Незакоммиченные правки: $STEM/branch.patch"
+        fi
+        if git -C "$WT_DIR" ls-files --others --exclude-standard | grep -q .; then
+            (cd "$WT_DIR" && git ls-files --others --exclude-standard -z | tar czf "$STEM/untracked.tgz" --null -T -)
+            echo "  Untracked-файлы: $STEM/untracked.tgz"
+            CLEAN=1
+        fi
+    fi
+
+    # 2. Локальные коммиты вне базы — тег + патч (wt-remove их не простит)
+    if [ "$(git -C "$WT_DIR" rev-list --count "$BASE..HEAD")" -gt 0 ]; then
+        mkdir -p "$STEM"
+        STEM_USED=1
+        TAG="wt-backup-$NAME-$(date +%Y%m%d-%H%M%S)"
+        git -C "$WT_DIR" tag "$TAG" HEAD
+        git -C "$WT_DIR" diff "$BASE"...HEAD > "$STEM/commits.patch"
+        echo "  Локальные коммиты: тег $TAG, патч $STEM/commits.patch"
+    fi
+
+    # 3. Сброс на свежую базу; ignored (local.conf, .wt-db, .odoo-data) clean не трогает
+    git -C "$WT_DIR" reset --hard "$BASE"
+    if [ -n "$CLEAN" ]; then
+        git -C "$WT_DIR" clean -fd
+    fi
+
+    echo ""
+    BR="$(git -C "$WT_DIR" branch --show-current)"
+    if [ -n "$BR" ]; then
+        echo "Готово: $WT_DIR, ветка $BR на $BASE ($(git -C "$WT_DIR" rev-parse --short HEAD))"
+    else
+        echo "Готово: $WT_DIR, detached HEAD на $BASE ($(git -C "$WT_DIR" rev-parse --short HEAD))"
+    fi
+    if [ -n "$STEM_USED" ]; then
+        echo "Несившее сохранено в $STEM — внеси заново по свежим файлам и перегони тесты"
+    fi
+
 # ---------------------------------------------------------------------------
 # CI
 
