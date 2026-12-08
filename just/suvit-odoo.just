@@ -381,7 +381,14 @@ wt-reset name="":
     BASE_BRANCH="${BASE#*/}"
 
     echo "Fetch $REMOTE $BASE_BRANCH..."
-    git fetch "$REMOTE" "$BASE_BRANCH"
+    # ssh-сервер сбрасывает kex при частых подключениях из нескольких wt подряд:
+    # одиночный fetch падает kex_exchange_identification ДО всех действий рецепта
+    # (урок ретро 08.12: два таких падения подряд за утро)
+    n=0
+    until git fetch "$REMOTE" "$BASE_BRANCH"; do
+        n=$((n+1)); [ $n -ge 3 ] && { echo "fetch не прошёл после 3 попыток"; exit 1; }
+        sleep 3
+    done
 
     STEM="/tmp/wt-reset-$NAME-$(date +%Y%m%d-%H%M%S)"
     STEM_USED=""
@@ -523,9 +530,20 @@ prod-sql *sql:
     # ssh "psql -c \"...\""), и внутренние двойные кавычки колонок ("end")
     # на удалённой стороне закрывали строку -c — syntax error по голому
     # ключевому слову (урок E154, 02.12.2026).
+    # ВНИМАНИЕ: обёртка read-only (BEGIN TRANSACTION READ ONLY ... ROLLBACK):
+    # DDL (ALTER TABLE ...), VACUUM и прочее вне SELECT через неё МОЛЧА
+    # откатывается — применять только напрямую
+    # ssh "$PROD_SSH_USER@$host" psql "$db" -c '...' (урок ретро 08.12.2026,
+    # PG-тюнинг боя). Чтение - оставаться здесь.
     query=$(printf 'BEGIN TRANSACTION READ ONLY; %s; ROLLBACK' "$*" | base64 -w0)
     if out=$(ssh ${PROD_SSH_USER:?задайте export PROD_SSH_USER в justfile проекта}@${PROD_HOST:-{{PROD_HOST}}} "psql ${PROD_DB:-{{PROD_DB}}} -At -F' | ' -c \"\$(echo ${query} | base64 -d)\""); then
-        printf '%s\n' "$out" | sed '1d;$d'
+        rows=$(printf '%s\n' "$out" | sed '1d;$d')
+        # Пустой вывод = 0 строк: без маркера неотличим от сбоя (урок E251, 08.12.2026)
+        if [ -n "$rows" ]; then
+            printf '%s\n' "$rows"
+        else
+            echo '0 строк'
+        fi
     else
         status=$?
         printf '%s\n' "$out" >&2
@@ -627,3 +645,64 @@ test-module module conf="local.conf":
     else
         echo "рестарт не требуется (выкат до старта процесса)"
     fi
+
+# Статус CI-пайплайна gitlab.suvit.ru по sha ветки (дефолт HEAD): вердикт
+# + красные джобы. Ретро 07.12 (e190): рукописные /tmp-опросники собирались
+# заново каждую волну. Проект берётся из origin текущего репо.
+# Пример: just ci-status            # HEAD текущего репо
+#         just ci-status 09c235da6e
+[positional-arguments]
+ci-status SHA="":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    sha=${1:-$(git rev-parse HEAD)}
+    remote=$(git remote get-url origin | sed -E 's#.*gitlab\.suvit\.ru[:/]##; s#\.git$##')
+    proj=$(python3 -c "import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=''))" "$remote")
+    glab api "projects/$proj/repository/commits/$sha/statuses" 2>/dev/null | python3 -c '
+    import json, sys
+    d = json.load(sys.stdin)
+    if not d:
+        print("VERDICT: NO-PIPELINE (не создан или sha не пушен)")
+        raise SystemExit
+    st = [x.get("status") for x in d]
+    for x in d:
+        if x.get("status") == "failed":
+            print("FAIL", x.get("name"))
+    if any(s == "failed" for s in st):
+        print("VERDICT: FAILED")
+    elif all(s in ("success", "skipped") for s in st):
+        print("VERDICT: SUCCESS")
+    else:
+        print("VERDICT: RUNNING")'
+
+# Ждать вердикта CI: опрос ci-status каждые 10 мин, максимум 4 ч.
+# Пример: just ci-watch            # HEAD
+#         just ci-watch 09c235da6e
+[positional-arguments]
+ci-watch SHA="":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    sha=${1:-$(git rev-parse HEAD)}
+    for i in $(seq 1 24); do
+      sleep 600
+      out=$(just --quiet ci-status "$sha" || true)
+      echo "poll $i: $(echo "$out" | /usr/bin/grep VERDICT || echo '?')"
+      if echo "$out" | grep -q "VERDICT: SUCCESS"; then echo "$out"; exit 0; fi
+      if echo "$out" | grep -q "VERDICT: FAILED"; then echo "$out"; exit 1; fi
+    done
+    echo "VERDICT: TIMEOUT-4H"; exit 1
+
+# Топ активных запросов на бою (pg_stat_activity): кто выполняется прямо
+# сейчас, с ожиданиями и возрастом запроса. Ретро 08.12.2026 (mailmsg:
+# поллинг pg_stat_activity собирался руками трижды за сессию).
+# Пример: just prod-activity          # один снапшот
+#         just prod-activity 5        # 5 снапшотов с паузой 2 с
+prod-activity shots="1":
+    #!/usr/bin/env bash
+    i=0
+    while [ "$i" -lt "{{shots}}" ]; do
+        echo "=== $(date +%H:%M:%S) ==="
+        ssh ${PROD_SSH_USER:?задайте export PROD_SSH_USER в justfile проекта}@${PROD_HOST:-{{PROD_HOST}}} "psql ${PROD_DB:-{{PROD_DB}}} -At -c \"SELECT pid || ' | ' || state || ' | ' || coalesce((now()-query_start)::text,'') || ' | ' || coalesce(wait_event_type,'') || '/' || coalesce(wait_event,'') || ' | ' || left(regexp_replace(query, '[[:cntrl:]]+', ' ', 'g'), 160) FROM pg_stat_activity WHERE backend_type='client backend' AND state NOT IN ('idle', 'idle in transaction (aborted)') AND query NOT ILIKE '%pg_stat_activity%' ORDER BY query_start\"" || echo '(ssh сбой — снапшот пропущен)'
+        i=$((i+1))
+        if [ "$i" -lt "{{shots}}" ]; then sleep 2; fi
+    done
