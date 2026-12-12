@@ -135,6 +135,11 @@ dump-load file db="":
     done
 
     head_dump() { case "$FILE" in *.gz) gunzip -c "$FILE" 2>/dev/null;; *) head -c 400000 "$FILE";; esac | head -c 400000; }
+    if [ "$(head_dump | head -c 5)" = "PGDMP" ]; then
+        echo "Это дамп формата -Fc (custom, магия PGDMP) — dump-load раскатывает только plain SQL."
+        echo "pg_restore PG16 из контейнера: docker cp '$FILE' postgresdb16:/tmp/ && docker exec postgresdb16 pg_restore -U <DB_USER> -d <база> --no-owner -j 4"
+        exit 1
+    fi
     SRC_DB="$(head_dump | sed -n 's/^CREATE DATABASE "\([^"]*\)".*/\1/p' | head -1)"
     if [ -n "$SRC_DB" ]; then
         echo "Дамп с -C (встроенное имя базы: $SRC_DB) — переименовываю в $DB"
